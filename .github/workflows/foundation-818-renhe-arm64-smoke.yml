@@ -1,0 +1,108 @@
+name: Foundation 818 Renhe native ARM64 smoke
+
+on:
+  push:
+    branches: [ci/foundation-818-renhe-arm64-smoke]
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Build and smoke the pinned public source with native Docker
+        shell: bash
+        run: |
+          printf 'run=%s attempt=%s event=%s ref=%s candidate=%s workflow=%s workflow_sha=%s runner_arch=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" \
+            "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" "$RUNNER_ARCH"
+          unset DOCKER_CONFIG
+          set -Eeuo pipefail
+          trap 'printf "FAIL line=%s rc=%s\n" "$LINENO" "$?" >&2' ERR
+
+          sha=d3e14859d171825a815a42156a25c9b1db132eef
+          tree=2ec668c778f90cdf2cfe135197b30b20eb7f7d36
+          repo=https://github.com/hohsiang-lab/client-renhe-child-safety-web.git
+          host=$(uname -s)/$(uname -m)
+          printf 'host=%s\n' "$host"
+          if [[ $host != Linux/aarch64 && $host != Linux/arm64 ]]; then
+            printf 'Refusing non-native ARM64 Linux host: %s\n' "$host" >&2
+            exit 1
+          fi
+
+          work=$(mktemp -d "$PWD/renhe-arm64.XXXXXXXX")
+          mkdir "$work/home"
+          export HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 DOCKER_BUILDKIT=1
+          printf 'utc=%s work=%s\n' "$(date -u +%FT%TZ)" "$work"
+          git_public() { git -c credential.helper= -c core.hooksPath=/dev/null "$@"; }
+          d() { docker --host unix:///var/run/docker.sock "$@"; }
+          server=$(d info --format '{{.OSType}}/{{.Architecture}}')
+          printf 'docker_server=%s\n' "$server"
+          if [[ $server != linux/aarch64 && $server != linux/arm64 ]]; then
+            printf 'Refusing non-native ARM64 Docker server: %s\n' "$server" >&2
+            exit 1
+          fi
+
+          src="$work/source"
+          git_public init --quiet "$src"
+          git_public -C "$src" fetch --no-tags --depth=1 "$repo" "$sha"
+          git_public -C "$src" switch --detach FETCH_HEAD
+          actual_sha=$(git_public -C "$src" rev-parse HEAD)
+          actual_tree=$(git_public -C "$src" rev-parse 'HEAD^{tree}')
+          printf 'checkout=%s tree=%s\n' "$actual_sha" "$actual_tree"
+          [[ $actual_sha == "$sha" && $actual_tree == "$tree" ]]
+          [[ -z $(git_public -C "$src" status --porcelain --untracked-files=all) ]]
+          git_public -C "$src" hash-object Dockerfile nginx.conf package-lock.json
+
+          local_ref="renhe-arm64-smoke:${work##*.}"
+          build_start=$SECONDS
+          d build --platform linux/arm64 --pull --progress plain --tag "$local_ref" \
+            --label "org.opencontainers.image.revision=$sha" "$src"
+          printf 'build_elapsed_s=%s\n' "$((SECONDS - build_start))"
+          image_id=$(d image inspect --format '{{.Id}}' "$local_ref")
+          image_contract=$(d image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id")
+          printf 'local_config_id=%s image_contract=%s\n' "$image_id" "$image_contract"
+          [[ $image_id =~ ^sha256:[0-9a-f]{64}$ && $image_contract == "linux/arm64 101:101 $sha" ]]
+
+          cid=''
+          cleanup() {
+            rc=$?
+            if [[ -n $cid ]]; then
+              d logs "$cid" || :
+              if ! d rm -f "$cid"; then
+                printf 'Could not remove owned container %s\n' "$cid" >&2
+                [[ $rc != 0 ]] || rc=1
+              fi
+            fi
+            printf 'exit=%s\n' "$rc"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          cid=$(d run --pull=never --detach --publish 127.0.0.1::8080 "$image_id")
+          printf 'container=%s\n' "$cid"
+          d exec "$cid" awk '/^Uid:/{print;u=($2==101&&$3==101)} /^Gid:/{print;g=($2==101&&$3==101)} END{exit !(u&&g)}' /proc/1/status
+          hostport=$(d port "$cid" 8080/tcp)
+          [[ $hostport =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          base="http://$hostport"
+          http() { curl -q --noproxy '*' --silent --show-error --connect-timeout 2 --max-time 5 "$@"; }
+          http --retry 10 --retry-delay 1 --retry-connrefused --retry-max-time 20 --fail \
+            --output "$work/health" "$base/healthz"
+          status() {
+            local expected=$1 route=$2 body=$3 actual
+            actual=$(http --output "$body" --write-out '%{http_code}' "$base$route") || return
+            printf 'HTTP %s %s (expected %s)\n' "$actual" "$route" "$expected"
+            [[ $actual == "$expected" ]]
+          }
+          status 200 /healthz "$work/health"
+          printf 'ok\n' | cmp - "$work/health"
+          status 200 / "$work/index"
+          status 200 /trusted-adult "$work/deep-link"
+          cmp "$work/index" "$work/deep-link"
+          grep -Fq '<title>保護自己大冒險</title>' "$work/index"
+          js=$(sed -nE 's@.*<script[^>]*src="(/assets/[A-Za-z0-9._-]+\.js)"[^>]*>.*@\1@p' "$work/index")
+          [[ $js =~ ^/assets/[A-Za-z0-9._-]+\.js$ ]]
+          status 200 "$js" "$work/app.js"
+          [[ -s $work/app.js ]] && ! cmp -s "$work/index" "$work/app.js" || exit 1
+          status 404 /assets/renhe-smoke-intentionally-missing.js "$work/missing"
+          printf 'PASS Renhe native ARM64 no-publish HTTP smoke\n'
